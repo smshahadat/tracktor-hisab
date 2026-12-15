@@ -298,7 +298,7 @@ let cloudBase=null,cloudQueue=Promise.resolve(),cloudPending=0;
 const cloneState=v=>v===undefined?undefined:JSON.parse(JSON.stringify(v));
 const sameState=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 function mergeArrayKey(path,item){if(!item||typeof item!=='object')return null;if(path.endsWith('.plots'))return item.groupId?String(item.groupId)+'|'+String(item.vehicle||'tractor'):null;return item.id!==undefined&&item.id!==null?String(item.id):null}
-function mergeConcurrentState(base,local,remote,path='root'){
+function mergeConcurrentStateCore(base,local,remote,path='root'){
  // Three-way merge: একই সময়ে দুই ফোনে আলাদা রেকর্ড যোগ/সম্পাদনা হলে দুটিই রাখা হয়।
  if(sameState(local,base))return cloneState(remote);
  if(sameState(remote,base))return cloneState(local);
@@ -313,11 +313,11 @@ function mergeConcurrentState(base,local,remote,path='root'){
   const keys=[...new Set([...bm.keys(),...lm.keys(),...rm.keys()])],out=[];
   for(const k of keys){
    const hb=bm.has(k),hl=lm.has(k),hr=rm.has(k),bv=bm.get(k),lv=lm.get(k),rv=rm.get(k);let v;
-   if(!hb){if(hl&&hr)v=mergeConcurrentState(undefined,lv,rv,path+'[]');else v=hl?lv:rv;}
+   if(!hb){if(hl&&hr)v=mergeConcurrentStateCore(undefined,lv,rv,path+'[]');else v=hl?lv:rv;}
    else if(!hl&&!hr)continue;
    else if(!hl){if(sameState(rv,bv))continue;v=rv;}
    else if(!hr){if(sameState(lv,bv))continue;v=lv;}
-   else v=mergeConcurrentState(bv,lv,rv,path+'[]');
+   else v=mergeConcurrentStateCore(bv,lv,rv,path+'[]');
    if(v!==undefined)out.push(cloneState(v));
   }
   return out;
@@ -328,11 +328,11 @@ function mergeConcurrentState(base,local,remote,path='root'){
   const keys=new Set([...Object.keys(b),...Object.keys(l),...Object.keys(r)]),out={};
   for(const k of keys){
    const hb=Object.prototype.hasOwnProperty.call(b,k),hl=Object.prototype.hasOwnProperty.call(l,k),hr=Object.prototype.hasOwnProperty.call(r,k);let v;
-   if(!hb){if(hl&&hr)v=mergeConcurrentState(undefined,l[k],r[k],path+'.'+k);else v=hl?l[k]:r[k];}
+   if(!hb){if(hl&&hr)v=mergeConcurrentStateCore(undefined,l[k],r[k],path+'.'+k);else v=hl?l[k]:r[k];}
    else if(!hl&&!hr)continue;
    else if(!hl){if(sameState(r[k],b[k]))continue;v=r[k];}
    else if(!hr){if(sameState(l[k],b[k]))continue;v=l[k];}
-   else v=mergeConcurrentState(b[k],l[k],r[k],path+'.'+k);
+   else v=mergeConcurrentStateCore(b[k],l[k],r[k],path+'.'+k);
    if(v!==undefined)out[k]=cloneState(v);
   }
   return out;
@@ -341,7 +341,30 @@ function mergeConcurrentState(base,local,remote,path='root'){
  // আলাদা রেকর্ড/ঘরের পরিবর্তন উপরের merge-এ একত্রিত হয়।
  return cloneState(local);
 }
-function applyCloudState(state){appState=cloneState(state);if(!Array.isArray(appState.seasons)||!appState.seasons.length)return;activeSeason=appState.seasons.find(x=>x.id===appState.activeSeasonId)||appState.seasons[0];appState.activeSeasonId=activeSeason.id;activeSeason.data=normalizeDb(activeSeason.data);db=activeSeason.data}
+
+function addSyncDeletion(type,customerId,recordId){
+ if(!appState.syncDeleted)appState.syncDeleted=[];
+ const id=type+'|'+String(customerId||'')+'|'+String(recordId||'');
+ if(!appState.syncDeleted.some(x=>x&&x.id===id))appState.syncDeleted.push({id,type,customerId:String(customerId||''),recordId:String(recordId||''),deletedAt:Date.now()});
+}
+function applySyncDeletions(state){
+ if(!state||!Array.isArray(state.syncDeleted))return state;
+ const deleted=new Set(state.syncDeleted.map(x=>x&&x.id).filter(Boolean));
+ for(const season of (state.seasons||[])){
+  const data=season&&season.data;if(!data)continue;
+  for(const c of (data.customers||[])){
+   if(Array.isArray(c.plots))c.plots=c.plots.filter(p=>!deleted.has('plot|'+String(c.id)+'|'+String(p.groupId)+'|'+String(p.vehicle||'tractor')));
+   if(Array.isArray(c.deposits))c.deposits=c.deposits.filter(d=>!deleted.has('deposit|'+String(c.id)+'|'+String(d.id)));
+  }
+  if(Array.isArray(data.expenses))data.expenses=data.expenses.filter(x=>!deleted.has('expense||'+String(x.id)));
+ }
+ return state;
+}
+function mergeConcurrentState(base,local,remote,path='root'){
+ const merged=mergeConcurrentStateCore(base,local,remote,path);
+ return path==='root'?applySyncDeletions(merged):merged;
+}
+function applyCloudState(state){appState=applySyncDeletions(cloneState(state));if(!Array.isArray(appState.seasons)||!appState.seasons.length)return;activeSeason=appState.seasons.find(x=>x.id===appState.activeSeasonId)||appState.seasons[0];appState.activeSeasonId=activeSeason.id;activeSeason.data=normalizeDb(activeSeason.data);db=activeSeason.data}
 function queueCloudSave(){if(!window.cloudReady||!window.cloudDoc)return;cloudPending++;cloudQueue=cloudQueue.then(async()=>{const local=cloneState(appState),base=cloneState(cloudBase||appState);let committed=null;try{await window.cloudDoc.firestore.runTransaction(async tx=>{const snap=await tx.get(window.cloudDoc);const remote=snap.exists&&snap.data().payload?snap.data().payload:base;committed=mergeConcurrentState(base,local,remote);tx.set(window.cloudDoc,{payload:committed,updatedAt:firebase.firestore.FieldValue.serverTimestamp()})});cloudBase=cloneState(committed);const current=cloneState(appState);const reconciled=mergeConcurrentState(local,current,committed);applyCloudState(reconciled);persistState();render();$('cloudStatus').innerHTML='☁️ নিরাপদ ক্লাউড সিঙ্ক চালু — <button type="button" class="mini" onclick="window.logoutFirebase&&window.logoutFirebase()">লগআউট</button>'}catch(e){console.error(e);$('cloudStatus').textContent='ক্লাউডে সংরক্ষণ হয়নি; ফোনে ডাটা রাখা হয়েছে: '+(e.message||'ইন্টারনেট/অনুমতি পরীক্ষা করুন')}finally{cloudPending=Math.max(0,cloudPending-1)}})}
 function save(){persistState();render();queueCloudSave()}
 $('copyNames').addEventListener('change',()=>{$('copyLands').disabled=!$('copyNames').checked;if(!$('copyNames').checked)$('copyLands').checked=false});
@@ -464,9 +487,9 @@ function saveC(closeAfter=true){
  savingCustomer=true;
  try{
   let target=c;if(!target){target={id:makeRecordId('customer'),deposits:[],plots:[]};db.customers.push(target);$('cid').value=target.id}
-  target.name=n;target.phone=$('phone').value.trim();target.village=$('village').value.trim();target.landType='সাধারণ জমি';target.plots=plots;target.rate=rate;target.oldAmount=old;target.oldNote=$('oldnote').value.trim();
+  if(isExisting){const newPlotKeys=new Set(plots.map(p=>String(p.groupId)+'|'+String(p.vehicle||'tractor')));for(const oldPlot of (target.plots||[])){const oldKey=String(oldPlot.groupId)+'|'+String(oldPlot.vehicle||'tractor');if(!newPlotKeys.has(oldKey))addSyncDeletion('plot',target.id,oldKey);}}target.name=n;target.phone=$('phone').value.trim();target.village=$('village').value.trim();target.landType='সাধারণ জমি';target.plots=plots;target.rate=rate;target.oldAmount=old;target.oldNote=$('oldnote').value.trim();
   if(deposit>0)target.deposits.push({id:makeRecordId('dep'),date:new Date().toISOString().slice(0,10),amount:deposit});
-  if(isExisting&&db.halkhataVisible&&(newHk!==previousHk||(Array.isArray(target.deposits)&&target.deposits.some(x=>x.type==='halkhata'&&x.adjustment)))){const today=new Date().toISOString().slice(0,10);if(!Array.isArray(target.deposits))target.deposits=[];target.deposits=target.deposits.filter(x=>x.type!=='halkhata');if(newHk>0)target.deposits.push({id:makeRecordId('dep'),date:today,amount:newHk,type:'halkhata'});if(!Array.isArray(target.accountAdjustments))target.accountAdjustments=[];target.accountAdjustments.push({id:makeRecordId('adjustment'),date:today,type:'হালখাতার জমা সংশোধন',previousAmount:previousHk,newAmount:newHk,amount:previousHk-newHk,note:newHk===0?'ভুল হালখাতা জমা বাতিল করা হয়েছে':'হালখাতার জমা সংশোধন করা হয়েছে'});target.halkhataDeposit=0;target.halkhataLegacyMigrated=true;}
+  if(isExisting&&db.halkhataVisible&&(newHk!==previousHk||(Array.isArray(target.deposits)&&target.deposits.some(x=>x.type==='halkhata'&&x.adjustment)))){const today=new Date().toISOString().slice(0,10);if(!Array.isArray(target.deposits))target.deposits=[];for(const oldDeposit of target.deposits.filter(x=>x.type==='halkhata')){if(!oldDeposit.id)oldDeposit.id=makeRecordId('legacy-deposit');addSyncDeletion('deposit',target.id,oldDeposit.id);}target.deposits=target.deposits.filter(x=>x.type!=='halkhata');if(newHk>0)target.deposits.push({id:makeRecordId('dep'),date:today,amount:newHk,type:'halkhata'});if(!Array.isArray(target.accountAdjustments))target.accountAdjustments=[];target.accountAdjustments.push({id:makeRecordId('adjustment'),date:today,type:'হালখাতার জমা সংশোধন',previousAmount:previousHk,newAmount:newHk,amount:previousHk-newHk,note:newHk===0?'ভুল হালখাতা জমা বাতিল করা হয়েছে':'হালখাতার জমা সংশোধন করা হয়েছে'});target.halkhataDeposit=0;target.halkhataLegacyMigrated=true;}
   if(closeAfter)closeM('cm');else $('deposit').value='';
   save();if(!closeAfter)refreshEmptyWarnings($('cm'));
  }finally{savingCustomer=false}
@@ -490,6 +513,9 @@ function editDeposit(id,index){
  if(raw===''||!Number.isFinite(n)||n<0)return alert('০ অথবা তার বেশি সঠিক টাকার পরিমাণ লিখুন');
  if(n===0){
   if(!confirm('এই '+tk(previous)+' সাধারণ জমাটি সম্পূর্ণ ডিলেট করবেন?'))return;
+  // ডিলিটের tombstone ক্লাউডে পাঠানো হয়, যাতে পুরোনো snapshot থেকে জমা আর ফিরে না আসে।
+  if(!item.id)item.id='legacy-deposit-'+c.id+'-'+index;
+  addSyncDeletion('deposit',c.id,item.id);
   c.deposits.splice(index,1);
   save();
   showToast('সাধারণ জমাটি ডিলেট হয়েছে');
@@ -525,7 +551,7 @@ function openFromLanding(kind,category){
 function openE(){if(selectedExpenseType)$('etype').value=selectedExpenseType;$('edate').value=new Date().toISOString().slice(0,10);$('enote').value='';$('eamount').value='';$('em').classList.add('show');refreshEmptyWarnings($('em'))}
 function saveE(closeAfter=true){if(savingExpense)return;const raw=$('eamount').value.trim(),n=Number(raw);if(raw===''||!Number.isFinite(n)||n<=0)return alert('সঠিক খরচের টাকা লিখুন');if(!$('edate').value)return alert('তারিখ নির্বাচন করুন');savingExpense=true;try{db.expenses.push({id:makeRecordId('expense'),date:$('edate').value,type:$('etype').value,note:$('enote').value,amount:n});if(closeAfter)closeM('em');else $('eamount').value='';save()}finally{savingExpense=false}}
 function renderE(){let l={fuel:'তেল',vehicle:'গাড়ির খরচ',driver:'ড্রাইভারের খরচ',other:'অন্যান্য'};let list=db.expenses.slice().reverse().filter(x=>!selectedExpenseType||x.type===selectedExpenseType);$('erows').innerHTML=list.map(x=>`<tr><td>${x.date}</td><td>${l[x.type]||'অন্যান্য'}</td><td>${safe(x.note)}</td><td>${tk(x.amount)}</td><td><button class="mini" onclick="delE('${x.id}')">মুছুন</button></td></tr>`).join('');$('noneE').textContent=selectedExpenseType?'এই বিভাগে এখনো কোনো খরচ যোগ করা হয়নি।':'এখনো খরচ যোগ করা হয়নি।';$('noneE').classList.toggle('hidden',list.length>0);$('totalExpenseOverall').textContent=tk(db.expenses.reduce((s,x)=>s+(Number(x.amount)||0),0))}
-function delE(id){if(confirm('খরচ মুছবেন?')){db.expenses=db.expenses.filter(x=>x.id!==id);save()}}
+function delE(id){if(confirm('খরচ মুছবেন?')){addSyncDeletion('expense','',id);db.expenses=db.expenses.filter(x=>x.id!==id);save()}}
 function saveRate(){const generalRaw=$('rate').value.trim(),otherRaw=$('otherRate').value.trim(),general=Number(generalRaw),other=Number(otherRaw);if(generalRaw===''||!Number.isFinite(general)||general<0)return alert('সাধারণ জমির সঠিক দর দিন');if(otherRaw===''||!Number.isFinite(other)||other<0)return alert('অন্যান্য জমির সঠিক দর দিন');db.rate=general;db.otherRate=other;save();alert('দুই ক্যাটাগরির দর সংরক্ষিত হয়েছে। পুরোনো ও নতুন সব হিসাব নতুন দর অনুযায়ী আপডেট হয়েছে।')}
 function fixVillageSpelling(){const from='ভোবানীপুর',to='ভবানীপুর';let changed=0;for(const season of (appState.seasons||[])){const data=season.data;if(!data||!Array.isArray(data.customers))continue;for(const customer of data.customers){if(String(customer.village||'').trim()===from)changed++;}}if(!changed){alert('“ভোবানীপুর” নামে কোনো গ্রাম পাওয়া যায়নি। কোনো তথ্য পরিবর্তন করা হয়নি।');return;}if(!confirm('মোট '+fmt(changed)+' জন গ্রাহকের গ্রামের নাম “ভোবানীপুর” থেকে “ভবানীপুর” করা হবে। শুধু গ্রামের নাম বদলাবে; অন্য তথ্য ও হিসাব অপরিবর্তিত থাকবে। এগোবেন?'))return;let updated=0;for(const season of (appState.seasons||[])){const data=season.data;if(!data||!Array.isArray(data.customers))continue;for(const customer of data.customers){if(String(customer.village||'').trim()===from){customer.village=to;updated++;}}}save();alert(fmt(updated)+' জন গ্রাহকের গ্রামের নাম “ভবানীপুর” করা হয়েছে। ক্লাউডে সিঙ্ক সম্পন্ন হলে অন্য ফোনেও দেখা যাবে।')}
 
