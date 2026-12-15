@@ -297,7 +297,9 @@ function persistState(){activeSeason.data=db;localStorage.setItem(STORE_KEY,JSON
 let cloudBase=null,cloudQueue=Promise.resolve(),cloudPending=0;
 const cloneState=v=>v===undefined?undefined:JSON.parse(JSON.stringify(v));
 const sameState=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
-function mergeArrayKey(path,item){if(!item||typeof item!=='object')return null;if(path.endsWith('.plots'))return item.groupId?String(item.groupId)+'|'+String(item.vehicle||'tractor'):null;return item.id!==undefined&&item.id!==null?String(item.id):null}
+function plotSyncKey(plot){return String(plot?.groupId||'')+'|'+String(plot?.vehicle||'tractor')}
+function plotDeletionId(customerId,plot){return 'plot|'+String(customerId||'')+'|'+plotSyncKey(plot)}
+function mergeArrayKey(path,item){if(!item||typeof item!=='object')return null;if(path.endsWith('.plots'))return item.groupId?plotSyncKey(item):null;return item.id!==undefined&&item.id!==null?String(item.id):null}
 function mergeConcurrentStateCore(base,local,remote,path='root'){
  // Three-way merge: একই সময়ে দুই ফোনে আলাদা রেকর্ড যোগ/সম্পাদনা হলে দুটিই রাখা হয়।
  if(sameState(local,base))return cloneState(remote);
@@ -353,7 +355,7 @@ function applySyncDeletions(state){
  for(const season of (state.seasons||[])){
   const data=season&&season.data;if(!data)continue;
   for(const c of (data.customers||[])){
-   if(Array.isArray(c.plots))c.plots=c.plots.filter(p=>!deleted.has('plot|'+String(c.id)+'|'+String(p.groupId)+'|'+String(p.vehicle||'tractor')));
+   if(Array.isArray(c.plots))c.plots=c.plots.filter(p=>!deleted.has(plotDeletionId(c.id,p)));
    if(Array.isArray(c.deposits))c.deposits=c.deposits.filter(d=>!deleted.has('deposit|'+String(c.id)+'|'+String(d.id)));
   }
   if(Array.isArray(data.expenses))data.expenses=data.expenses.filter(x=>!deleted.has('expense||'+String(x.id)));
@@ -487,7 +489,7 @@ function saveC(closeAfter=true){
  savingCustomer=true;
  try{
   let target=c;if(!target){target={id:makeRecordId('customer'),deposits:[],plots:[]};db.customers.push(target);$('cid').value=target.id}
-  if(isExisting){const newPlotKeys=new Set(plots.map(p=>String(p.groupId)+'|'+String(p.vehicle||'tractor')));for(const oldPlot of (target.plots||[])){const oldKey=String(oldPlot.groupId)+'|'+String(oldPlot.vehicle||'tractor');if(!newPlotKeys.has(oldKey))addSyncDeletion('plot',target.id,oldKey);}}target.name=n;target.phone=$('phone').value.trim();target.village=$('village').value.trim();target.landType='সাধারণ জমি';target.plots=plots;target.rate=rate;target.oldAmount=old;target.oldNote=$('oldnote').value.trim();
+  if(isExisting){const newPlotKeys=new Set(plots.map(plotSyncKey));for(const oldPlot of (target.plots||[])){const oldKey=plotSyncKey(oldPlot);if(!newPlotKeys.has(oldKey))addSyncDeletion('plot',target.id,oldKey);}}target.name=n;target.phone=$('phone').value.trim();target.village=$('village').value.trim();target.landType='সাধারণ জমি';target.plots=plots;target.rate=rate;target.oldAmount=old;target.oldNote=$('oldnote').value.trim();
   if(deposit>0)target.deposits.push({id:makeRecordId('dep'),date:new Date().toISOString().slice(0,10),amount:deposit});
   if(isExisting&&db.halkhataVisible&&(newHk!==previousHk||(Array.isArray(target.deposits)&&target.deposits.some(x=>x.type==='halkhata'&&x.adjustment)))){const today=new Date().toISOString().slice(0,10);if(!Array.isArray(target.deposits))target.deposits=[];for(const oldDeposit of target.deposits.filter(x=>x.type==='halkhata')){if(!oldDeposit.id)oldDeposit.id=makeRecordId('legacy-deposit');addSyncDeletion('deposit',target.id,oldDeposit.id);}target.deposits=target.deposits.filter(x=>x.type!=='halkhata');if(newHk>0)target.deposits.push({id:makeRecordId('dep'),date:today,amount:newHk,type:'halkhata'});if(!Array.isArray(target.accountAdjustments))target.accountAdjustments=[];target.accountAdjustments.push({id:makeRecordId('adjustment'),date:today,type:'হালখাতার জমা সংশোধন',previousAmount:previousHk,newAmount:newHk,amount:previousHk-newHk,note:newHk===0?'ভুল হালখাতা জমা বাতিল করা হয়েছে':'হালখাতার জমা সংশোধন করা হয়েছে'});target.halkhataDeposit=0;target.halkhataLegacyMigrated=true;}
   if(closeAfter)closeM('cm');else $('deposit').value='';
@@ -511,19 +513,15 @@ function editDeposit(id,index){
  if(v===null)return;
  const raw=String(v).trim(),n=Number(raw);
  if(raw===''||!Number.isFinite(n)||n<0)return alert('০ অথবা তার বেশি সঠিক টাকার পরিমাণ লিখুন');
- if(n===0){
-  if(!confirm('এই '+tk(previous)+' সাধারণ জমাটি সম্পূর্ণ ডিলেট করবেন?'))return;
-  // ডিলিটের tombstone ক্লাউডে পাঠানো হয়, যাতে পুরোনো snapshot থেকে জমা আর ফিরে না আসে।
-  if(!item.id)item.id='legacy-deposit-'+c.id+'-'+index;
-  addSyncDeletion('deposit',c.id,item.id);
-  c.deposits.splice(index,1);
-  save();
-  showToast('সাধারণ জমাটি ডিলেট হয়েছে');
-  return;
- }
- item.amount=n;
+ if(n===0&&!confirm('এই '+tk(previous)+' সাধারণ জমাটি সম্পূর্ণ ডিলেট করবেন?'))return;
+ // পরিমাণ বদলালেও পুরোনো রেকর্ডটি tombstone দিয়ে বাদ দিয়ে নতুন ID-তে রাখা হয়।
+ // ফলে অন্য ফোনের পুরোনো snapshot/merge থেকেও আগের জমা আর ফিরে আসতে পারে না।
+ if(!item.id)item.id='legacy-deposit-'+c.id+'-'+index;
+ addSyncDeletion('deposit',c.id,item.id);
+ c.deposits.splice(index,1);
+ if(n>0)c.deposits.push({id:makeRecordId('dep'),date:item.date||new Date().toISOString().slice(0,10),amount:n,type:item.type||'general'});
  save();
- showToast('জমার পরিমাণ সংশোধন হয়েছে');
+ showToast(n===0?'সাধারণ জমাটি ডিলেট হয়েছে':'জমার পরিমাণ সংশোধন হয়েছে');
 }
 function depositTo(id){let c=db.customers.find(x=>x.id===id),v=prompt(c.name+' কত টাকা জমা দিয়েছে?');if(v===null)return;let n=+v;if(n<=0)return alert('সঠিক টাকা লিখুন');c.deposits.push({id:makeRecordId('dep'),date:new Date().toISOString().slice(0,10),amount:n});save()}
 function detail(id){let c=db.customers.find(x=>x.id===id);alert(`${c.name}\nমোবাইল: ${c.phone}\nগ্রাম: ${c.village||'উল্লেখ নেই'}\nজমির হিসাব:\n${c.plots.map((p,i)=>`${i+1}) ${p.vehicle==='tiller'?'টিলার':'ট্রাক্টর'}: ${p.size} × ${p.times} × ${plotRate(p,c)} = ${p.size*p.times*plotRate(p,c)}`).join('\n')}\nমোট চাষ: ${cult(c)}\nচাষের দাম: ${cultivationPrice(c)}\nপুরাতন টাকা: ${oldAmount(c)} (${c.oldNote||'বিবরণ নেই'})\nমোট দাম: ${price(c)}\nজমা: ${dep(c)}\nবাকি: ${price(c)-dep(c)}\nজমার ইতিহাস:\n${c.deposits.map(x=>x.date+' '+(x.type==='halkhata'?'হালখাতায় জমা ':'সাধারণ জমা ')+x.amount).join('\n')}\nহিসাব সংশোধনের বিবরণ:\n${(c.accountAdjustments||[]).map(x=>x.date+' '+x.note+' (আগে: '+x.previousAmount+', পরে: '+x.newAmount+')').join('\n')||'কোনো সংশোধন নেই'}`)}
